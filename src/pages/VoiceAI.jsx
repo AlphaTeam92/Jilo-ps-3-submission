@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Phone,
   PhoneCall,
@@ -21,6 +21,13 @@ import {
   Search,
   Filter,
   RefreshCw,
+  Bot,
+  User,
+  ArrowRight,
+  FileText,
+  AlertTriangle,
+  Info,
+  X,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -31,7 +38,14 @@ import {
   Tooltip,
   ResponsiveContainer,
 } from 'recharts';
-import { callLogs, supportedLanguages } from '../data/mockData';
+import {
+  callLogs,
+  supportedLanguages,
+  agentTemplates,
+  scheduledCalls,
+  agentScripts,
+} from '../data/mockData';
+import speechService from '../services/speechService';
 import './VoiceAI.css';
 
 const accuracyData = [
@@ -49,11 +63,329 @@ const sentimentColors = {
   Neutral: '#74c0fc',
   Concerned: '#fcc419',
   Negative: '#ff6b6b',
+  Cooperative: '#20c997',
 };
 
+const statusIcons = {
+  success: <CheckCircle size={14} />,
+  warning: <AlertTriangle size={14} />,
+  info: <Info size={14} />,
+};
+
+// ===== AGENT CALL SIMULATION COMPONENT =====
+function AgentCallSimulation({ call, onClose }) {
+  const [callState, setCallState] = useState('dialing'); // dialing, ringing, connected, completed
+  const [transcriptLines, setTranscriptLines] = useState([]);
+  const [extractedData, setExtractedData] = useState([]);
+  const [currentStep, setCurrentStep] = useState(-1); // -1 = greeting
+  const [elapsedTime, setElapsedTime] = useState(0);
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [speakingNow, setSpeakingNow] = useState(false);
+  const timerRef = useRef(null);
+  const stepTimerRef = useRef(null);
+  const abortRef = useRef(false);
+
+  const script = agentScripts[call.template] || agentScripts['chronic-checkin'];
+  const patientName = call.patient.split(' ')[0];
+
+  // Speak text aloud if voice is enabled (fire-and-forget — never blocks conversation flow)
+  const speakText = useCallback((text, lang) => {
+    if (!voiceEnabled || abortRef.current) return;
+    setSpeakingNow(true);
+    speechService.speak(text, lang || call.language)
+      .catch(() => { /* ignore */ })
+      .finally(() => {
+        if (!abortRef.current) setSpeakingNow(false);
+      });
+  }, [voiceEnabled, call.language]);
+
+  // Timer
+  useEffect(() => {
+    if (callState === 'connected') {
+      timerRef.current = setInterval(() => setElapsedTime(t => t + 1), 1000);
+    }
+    return () => clearInterval(timerRef.current);
+  }, [callState]);
+
+  // Reset abortRef on mount (StrictMode-safe) & clean up on unmount
+  useEffect(() => {
+    // CRITICAL: Reset abort flag on mount — StrictMode's double-invoke
+    // cleanup sets this to true, which would permanently block conversation flow.
+    abortRef.current = false;
+
+    return () => {
+      abortRef.current = true;
+      speechService.stop();
+      clearInterval(timerRef.current);
+      clearTimeout(stepTimerRef.current);
+    };
+  }, []);
+
+  // Call state machine (with proper cleanup for StrictMode)
+  useEffect(() => {
+    let timer;
+    if (callState === 'dialing') {
+      timer = setTimeout(() => setCallState('ringing'), 1500);
+    } else if (callState === 'ringing') {
+      timer = setTimeout(() => {
+        setCallState('connected');
+        setCurrentStep(-1);
+      }, 2500);
+    }
+    return () => clearTimeout(timer);
+  }, [callState]);
+
+  // Conversation flow with voice
+  useEffect(() => {
+    if (callState !== 'connected') return;
+    if (abortRef.current) return;
+
+    const advanceConversation = () => {
+      // Calculate delay based on text length (roughly 70ms per character with a min/max)
+      const getDelay = (text) => Math.min(Math.max(text.length * 70, 2000), 8000);
+
+      if (currentStep === -1) {
+        // Greeting
+        const greetingText = script.greeting.hi.replace('{patient}', patientName);
+        setTranscriptLines([{
+          speaker: 'ai',
+          hi: greetingText,
+          en: script.greeting.en.replace('{patient}', patientName),
+        }]);
+        speakText(greetingText);
+        
+        if (!abortRef.current) {
+          stepTimerRef.current = setTimeout(() => {
+            if (!abortRef.current) setCurrentStep(0);
+          }, getDelay(greetingText) + 500);
+        }
+      } else if (currentStep < script.steps.length) {
+        const step = script.steps[currentStep];
+        // AI asks
+        setTranscriptLines(prev => [
+          ...prev,
+          { speaker: 'ai', hi: step.ai.hi, en: step.ai.en },
+        ]);
+        speakText(step.ai.hi);
+        
+        // Patient responds (simulated after AI finishes + brief pause)
+        stepTimerRef.current = setTimeout(() => {
+          if (abortRef.current) return;
+          setTranscriptLines(prev => [
+            ...prev,
+            { speaker: 'patient', hi: step.patient.hi, en: step.patient.en },
+          ]);
+          setExtractedData(prev => [...prev, step.extracted]);
+          
+          // Next step
+          stepTimerRef.current = setTimeout(() => {
+            if (!abortRef.current) setCurrentStep(s => s + 1);
+          }, 2000);
+        }, getDelay(step.ai.hi) + 500);
+      } else {
+        // Closing
+        const closingText = script.closing.hi.replace('{patient}', patientName);
+        setTranscriptLines(prev => [
+          ...prev,
+          {
+            speaker: 'ai',
+            hi: closingText,
+            en: script.closing.en.replace('{patient}', patientName),
+          },
+        ]);
+        speakText(closingText);
+        
+        if (!abortRef.current) {
+          stepTimerRef.current = setTimeout(() => {
+            clearInterval(timerRef.current);
+            if (!abortRef.current) setCallState('completed');
+          }, getDelay(closingText) + 1000);
+        }
+      }
+    };
+
+    advanceConversation();
+    return () => clearTimeout(stepTimerRef.current);
+  }, [callState, currentStep]);
+
+  // Auto-scroll transcript
+  const transcriptRef = useRef(null);
+  useEffect(() => {
+    if (transcriptRef.current) {
+      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
+    }
+  }, [transcriptLines]);
+
+  const formatTime = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+
+  const template = agentTemplates.find(t => t.id === call.template);
+
+  return (
+    <div className="agent-call-overlay">
+      <div className="agent-call-panel">
+        {/* Header */}
+        <div className="agent-call-header">
+          <div className="agent-call-patient-info">
+            <div className={`agent-call-status-icon ${callState}`}>
+              {callState === 'dialing' && <Phone size={20} />}
+              {callState === 'ringing' && <PhoneCall size={20} />}
+              {callState === 'connected' && <Mic size={20} />}
+              {callState === 'completed' && <CheckCircle size={20} />}
+            </div>
+            <div>
+              <h2>{call.patient}</h2>
+              <div className="agent-call-meta">
+                <span className="badge badge-primary">{call.language}</span>
+                <span className="badge badge-info">{template?.name}</span>
+                {callState === 'connected' && (
+                  <span className="agent-call-timer">
+                    <Clock size={12} /> {formatTime(elapsedTime)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="agent-call-actions">
+            <button
+              className={`btn btn-sm ${voiceEnabled ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => { setVoiceEnabled(v => !v); if (voiceEnabled) speechService.stop(); }}
+              title={voiceEnabled ? 'Voice ON — click to mute' : 'Voice OFF — click to enable'}
+            >
+              {voiceEnabled ? <Volume2 size={14} /> : <MicOff size={14} />}
+              {voiceEnabled ? ' Voice ON' : ' Muted'}
+            </button>
+            {callState !== 'completed' && (
+              <button className="btn btn-danger btn-sm" onClick={() => { abortRef.current = true; speechService.stop(); clearInterval(timerRef.current); clearTimeout(stepTimerRef.current); setCallState('completed'); }}>
+                <PhoneOff size={14} /> End Call
+              </button>
+            )}
+            {callState === 'completed' && (
+              <button className="btn btn-secondary btn-sm" onClick={() => { speechService.stop(); onClose(); }}>
+                <X size={14} /> Close
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Call State Indicator */}
+        {(callState === 'dialing' || callState === 'ringing') && (
+          <div className="agent-call-connecting">
+            <div className="call-ripple-container">
+              <div className="call-ripple" />
+              <div className="call-ripple delay-1" />
+              <div className="call-ripple delay-2" />
+              <Phone size={32} className="call-center-icon" />
+            </div>
+            <h3>{callState === 'dialing' ? 'Dialing...' : 'Ringing...'}</h3>
+            <p className="text-muted">
+              {callState === 'dialing'
+                ? `Connecting to ${call.patient}...`
+                : `Waiting for ${call.patient.split(' ')[0]} to answer...`}
+            </p>
+          </div>
+        )}
+
+        {/* Active Call / Completed */}
+        {(callState === 'connected' || callState === 'completed') && (
+          <div className="agent-call-body">
+            {/* Transcript Panel */}
+            <div className="agent-transcript-panel">
+              <div className="agent-transcript-header">
+                <h3><FileText size={16} /> Live Transcript</h3>
+                <span className="badge badge-primary">{call.language} → English</span>
+              </div>
+              <div className="agent-transcript-scroll" ref={transcriptRef}>
+                {transcriptLines.map((line, i) => (
+                  <div key={i} className={`agent-transcript-line ${line.speaker}`}>
+                    <div className="agent-transcript-speaker-icon">
+                      {line.speaker === 'ai' ? <Bot size={16} /> : <User size={16} />}
+                    </div>
+                    <div className="agent-transcript-content">
+                      <span className="agent-transcript-speaker-label">
+                        {line.speaker === 'ai' ? 'JiloCare AI' : call.patient.split(' ')[0]}
+                      </span>
+                      <p className="agent-transcript-text">"{line.hi}"</p>
+                      <p className="agent-transcript-translation">{line.en}</p>
+                    </div>
+                  </div>
+                ))}
+                {callState === 'connected' && (
+                  <div className="agent-transcript-typing">
+                    <span className="typing-indicator">
+                      <span></span><span></span><span></span>
+                    </span>
+                    {speakingNow ? `🔊 AI speaking in ${call.language}...` : 'Processing conversation...'}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Data Extraction Panel */}
+            <div className="agent-data-panel">
+              <h3><Brain size={16} /> Extracted Data</h3>
+              <div className="agent-data-list">
+                {extractedData.length === 0 && (
+                  <p className="text-sm text-muted" style={{ textAlign: 'center', padding: '2rem 0' }}>
+                    Waiting for structured data from conversation...
+                  </p>
+                )}
+                {extractedData.map((item, i) => (
+                  <div key={i} className={`agent-data-item ${item.status}`}>
+                    <div className="agent-data-icon">
+                      {statusIcons[item.status]}
+                    </div>
+                    <div className="agent-data-content">
+                      <span className="agent-data-field">{item.field}</span>
+                      <span className="agent-data-value">{item.value}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Post-call Summary */}
+              {callState === 'completed' && script.postCallSummary && (
+                <div className="agent-postcall-summary">
+                  <h4>📋 AI Summary</h4>
+                  <div className="postcall-grid">
+                    <div className="postcall-item">
+                      <span className="postcall-label">Sentiment</span>
+                      <span className="badge badge-primary">{script.postCallSummary.sentiment}</span>
+                    </div>
+                    <div className="postcall-item">
+                      <span className="postcall-label">Risk Level</span>
+                      <span className={`badge badge-${script.postCallSummary.riskLevel === 'Low' ? 'success' : script.postCallSummary.riskLevel === 'Moderate' ? 'warning' : 'danger'}`}>
+                        {script.postCallSummary.riskLevel}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="postcall-recommendation">
+                    <strong>Recommendation:</strong>
+                    <p>{script.postCallSummary.recommendation}</p>
+                  </div>
+                  <div className="postcall-next-action">
+                    <strong>Next Action:</strong>
+                    <p>{script.postCallSummary.nextAction}</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ===== MAIN VOICE AI PAGE =====
 export default function VoiceAI() {
-  const [activeTab, setActiveTab] = useState('calls');
+  const [activeTab, setActiveTab] = useState('agent');
   const [isRecording, setIsRecording] = useState(false);
+  const [activeCall, setActiveCall] = useState(null);
+  const [selectedTemplate, setSelectedTemplate] = useState('all');
+
+  const filteredCalls = scheduledCalls.filter(c =>
+    selectedTemplate === 'all' || c.template === selectedTemplate
+  );
 
   return (
     <div className="page-container">
@@ -62,7 +394,7 @@ export default function VoiceAI() {
         <div className="voice-hero-content">
           <div className="voice-hero-left">
             <div className="voice-icon-large">
-              <Mic size={32} />
+              <Bot size={32} />
               <div className="voice-ripple" />
               <div className="voice-ripple delay-1" />
               <div className="voice-ripple delay-2" />
@@ -70,7 +402,7 @@ export default function VoiceAI() {
             <div>
               <h1>Voice AI Engine</h1>
               <p className="text-muted">
-                Multilingual speech-to-text with 95.2% accuracy, emotion detection, and continuous learning from interactions.
+                Outbound patient calling agent with multilingual Indic language support, emotion detection, and structured data collection.
               </p>
             </div>
           </div>
@@ -92,8 +424,8 @@ export default function VoiceAI() {
             <div className="voice-mini-stat">
               <Zap size={18} />
               <div>
-                <span className="mini-stat-value">234</span>
-                <span className="mini-stat-label">Active Calls</span>
+                <span className="mini-stat-value">{scheduledCalls.length}</span>
+                <span className="mini-stat-label">Queued Today</span>
               </div>
             </div>
             <div className="voice-mini-stat">
@@ -110,8 +442,8 @@ export default function VoiceAI() {
       {/* Tab Navigation */}
       <div className="tabs voice-tabs animate-fade-in delay-1">
         {[
+          { id: 'agent', label: 'Outbound Agent', icon: Bot },
           { id: 'calls', label: 'Call Logs', icon: Phone },
-          { id: 'live', label: 'Live Monitor', icon: PhoneCall },
           { id: 'languages', label: 'Language Packs', icon: Globe },
           { id: 'performance', label: 'Performance', icon: BarChart3 },
         ].map((tab) => (
@@ -127,14 +459,104 @@ export default function VoiceAI() {
         ))}
       </div>
 
-      {/* Call Logs Tab */}
+      {/* ===== AGENT TAB ===== */}
+      {activeTab === 'agent' && (
+        <div className="voice-section animate-fade-in">
+          {/* Agent Templates */}
+          <div className="card">
+            <div className="card-header">
+              <div>
+                <h3>Agent Templates</h3>
+                <p className="text-sm text-muted">Select a use case to filter the patient call queue</p>
+              </div>
+            </div>
+            <div className="agent-templates-grid">
+              <button
+                className={`agent-template-card ${selectedTemplate === 'all' ? 'active' : ''}`}
+                onClick={() => setSelectedTemplate('all')}
+              >
+                <span className="agent-template-icon">📋</span>
+                <span className="agent-template-name">All Calls</span>
+                <span className="agent-template-count">{scheduledCalls.length}</span>
+              </button>
+              {agentTemplates.map(t => {
+                const count = scheduledCalls.filter(c => c.template === t.id).length;
+                return (
+                  <button
+                    key={t.id}
+                    className={`agent-template-card ${selectedTemplate === t.id ? 'active' : ''}`}
+                    onClick={() => setSelectedTemplate(t.id)}
+                  >
+                    <span className="agent-template-icon">{t.icon}</span>
+                    <span className="agent-template-name">{t.name}</span>
+                    <span className="agent-template-count">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Patient Call Queue */}
+          <div className="card" style={{ marginTop: '1.5rem' }}>
+            <div className="card-header">
+              <div>
+                <h3>📞 Patient Call Queue — Today</h3>
+                <p className="text-sm text-muted">{filteredCalls.length} patients scheduled for outbound calls</p>
+              </div>
+              <button className="btn btn-primary btn-sm" onClick={() => filteredCalls.length > 0 && setActiveCall(filteredCalls[0])}>
+                <Play size={14} /> Start Auto-Dial
+              </button>
+            </div>
+            <div className="agent-call-queue">
+              {filteredCalls.map((call, i) => {
+                const template = agentTemplates.find(t => t.id === call.template);
+                return (
+                  <div key={i} className={`agent-queue-item priority-${call.priority}`}>
+                    <div className="agent-queue-time">
+                      <Clock size={14} />
+                      <span>{call.time}</span>
+                    </div>
+                    <div className="agent-queue-info">
+                      <div className="agent-queue-top">
+                        <strong>{call.patient}</strong>
+                        <div className="agent-queue-badges">
+                          <span className="badge badge-primary">{call.language}</span>
+                          <span className="badge badge-info">{template?.name}</span>
+                          {call.priority === 'high' && <span className="badge badge-danger">High Priority</span>}
+                        </div>
+                      </div>
+                      <p className="text-sm text-muted">{call.reason}</p>
+                    </div>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => setActiveCall(call)}
+                    >
+                      <Phone size={14} /> Call Now
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Call Simulation Overlay */}
+      {activeCall && (
+        <AgentCallSimulation
+          call={activeCall}
+          onClose={() => setActiveCall(null)}
+        />
+      )}
+
+      {/* ===== CALL LOGS TAB ===== */}
       {activeTab === 'calls' && (
         <div className="voice-section animate-fade-in">
           <div className="card">
             <div className="card-header">
               <div>
                 <h3>Recent Voice Interactions</h3>
-                <p className="text-sm text-muted">All AI-powered voice calls and their outcomes</p>
+                <p className="text-sm text-muted">All AI-powered outbound voice calls and their outcomes</p>
               </div>
               <div className="flex gap-sm">
                 <button className="btn btn-secondary btn-sm">
@@ -195,105 +617,7 @@ export default function VoiceAI() {
         </div>
       )}
 
-      {/* Live Monitor Tab */}
-      {activeTab === 'live' && (
-        <div className="voice-section animate-fade-in">
-          <div className="live-grid">
-            {/* Live Waveform */}
-            <div className="card live-card">
-              <div className="card-header">
-                <h3>Live Audio Stream</h3>
-                <div className="live-badge">
-                  <span className="live-dot" />
-                  Recording
-                </div>
-              </div>
-              <div className="waveform-container">
-                <div className="waveform">
-                  {Array.from({ length: 60 }).map((_, i) => (
-                    <div
-                      key={i}
-                      className="waveform-bar"
-                      style={{
-                        height: `${Math.random() * 80 + 20}%`,
-                        animationDelay: `${i * 0.05}s`,
-                      }}
-                    />
-                  ))}
-                </div>
-                <div className="waveform-controls">
-                  <button
-                    className={`record-btn ${isRecording ? 'active' : ''}`}
-                    onClick={() => setIsRecording(!isRecording)}
-                  >
-                    {isRecording ? <MicOff size={24} /> : <Mic size={24} />}
-                  </button>
-                  <div className="volume-control">
-                    <Volume2 size={16} />
-                    <div className="progress-bar" style={{ width: 120 }}>
-                      <div className="progress-fill teal" style={{ width: '75%' }} />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Live Transcript */}
-            <div className="card live-card">
-              <div className="card-header">
-                <h3>Real-time Transcript</h3>
-                <span className="badge badge-primary">Hindi → English</span>
-              </div>
-              <div className="transcript-container">
-                <div className="transcript-line patient">
-                  <span className="transcript-speaker">Patient:</span>
-                  <span className="transcript-text">
-                    "Haan doctor sahab, main apni dawai subah aur shaam le raha hoon. Blood sugar bhi check kiya kal."
-                  </span>
-                  <span className="transcript-translation">
-                    Translation: "Yes doctor, I am taking my medicine in the morning and evening. I also checked blood sugar yesterday."
-                  </span>
-                </div>
-                <div className="transcript-line ai">
-                  <span className="transcript-speaker">AI:</span>
-                  <span className="transcript-text">
-                    "Bahut accha! Aapka blood sugar kitna tha? Kya aapko koi side effects mehsoos ho rahe hain?"
-                  </span>
-                  <span className="transcript-translation">
-                    Translation: "Very good! What was your blood sugar? Are you feeling any side effects?"
-                  </span>
-                </div>
-                <div className="transcript-line patient">
-                  <span className="transcript-speaker">Patient:</span>
-                  <span className="transcript-text">
-                    "Fasting mein 130 tha. Side effect nahi hai koi, bas thoda neend zyada aa rahi hai."
-                  </span>
-                  <span className="transcript-translation">
-                    Translation: "Fasting was 130. No side effects, just feeling a bit more sleepy."
-                  </span>
-                </div>
-                <div className="transcript-typing">
-                  <span className="typing-indicator">
-                    <span></span><span></span><span></span>
-                  </span>
-                  Patient is speaking...
-                </div>
-              </div>
-              <div className="transcript-insights">
-                <h4>AI Insights</h4>
-                <div className="insight-tags">
-                  <span className="insight-tag success">✓ Medication Adherent</span>
-                  <span className="insight-tag info">Blood Sugar: 130 mg/dL (Fasting)</span>
-                  <span className="insight-tag warning">⚠ Reported Drowsiness</span>
-                  <span className="insight-tag neutral">Sentiment: Positive</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Language Packs Tab */}
+      {/* ===== LANGUAGE PACKS TAB ===== */}
       {activeTab === 'languages' && (
         <div className="voice-section animate-fade-in">
           <div className="card">
@@ -339,7 +663,7 @@ export default function VoiceAI() {
         </div>
       )}
 
-      {/* Performance Tab */}
+      {/* ===== PERFORMANCE TAB ===== */}
       {activeTab === 'performance' && (
         <div className="voice-section animate-fade-in">
           <div className="grid grid-2 gap-lg">
@@ -383,60 +707,24 @@ export default function VoiceAI() {
                 <h3>Engine Metrics</h3>
               </div>
               <div className="metrics-grid">
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Speech-to-Text Latency</span>
-                    <span className="metric-value">142ms</span>
+                {[
+                  { label: 'Speech-to-Text Latency', value: '142ms', pct: 85, color: 'teal' },
+                  { label: 'Emotion Detection Accuracy', value: '89.4%', pct: 89, color: 'indigo' },
+                  { label: 'Dialect Recognition', value: '91.7%', pct: 92, color: 'teal' },
+                  { label: 'Noise Cancellation', value: '97.2%', pct: 97, color: 'teal' },
+                  { label: 'Natural Language Understanding', value: '93.8%', pct: 94, color: 'indigo' },
+                  { label: 'Model Training Freshness', value: '2h ago', pct: 98, color: 'teal' },
+                ].map((metric, i) => (
+                  <div key={i} className="metric-item">
+                    <div className="metric-header">
+                      <span>{metric.label}</span>
+                      <span className="metric-value">{metric.value}</span>
+                    </div>
+                    <div className="progress-bar">
+                      <div className={`progress-fill ${metric.color}`} style={{ width: `${metric.pct}%` }} />
+                    </div>
                   </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill teal" style={{ width: '85%' }} />
-                  </div>
-                </div>
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Emotion Detection Accuracy</span>
-                    <span className="metric-value">89.4%</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill indigo" style={{ width: '89%' }} />
-                  </div>
-                </div>
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Dialect Recognition</span>
-                    <span className="metric-value">91.7%</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill teal" style={{ width: '92%' }} />
-                  </div>
-                </div>
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Noise Cancellation</span>
-                    <span className="metric-value">97.2%</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill teal" style={{ width: '97%' }} />
-                  </div>
-                </div>
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Natural Language Understanding</span>
-                    <span className="metric-value">93.8%</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill indigo" style={{ width: '94%' }} />
-                  </div>
-                </div>
-                <div className="metric-item">
-                  <div className="metric-header">
-                    <span>Model Training Freshness</span>
-                    <span className="metric-value">2h ago</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill teal" style={{ width: '98%' }} />
-                  </div>
-                </div>
+                ))}
               </div>
             </div>
           </div>

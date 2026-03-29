@@ -13,29 +13,7 @@ import {
 } from 'lucide-react';
 import { alerts as initialAlerts } from '../data/mockData';
 
-const allAlerts = [
-  ...initialAlerts,
-  {
-    id: 5, type: 'critical', title: 'System Overload Warning',
-    message: 'Voice AI engine CPU usage exceeded 90%. Auto-scaling initiated.',
-    time: '4 hours ago', read: false,
-  },
-  {
-    id: 6, type: 'info', title: 'New Language Pack Available',
-    message: 'Konkani dialect pack v2.1 is ready for deployment.',
-    time: '5 hours ago', read: true,
-  },
-  {
-    id: 7, type: 'warning', title: 'Low Adherence Trend',
-    message: 'COPD patient segment shows 12% drop in adherence this week.',
-    time: '6 hours ago', read: true,
-  },
-  {
-    id: 8, type: 'success', title: 'Campaign Milestone',
-    message: 'March Diabetes Outreach has reached 900 of 1250 target patients.',
-    time: '8 hours ago', read: true,
-  },
-];
+const allAlerts = initialAlerts;
 
 const iconMap = {
   critical: <AlertCircle size={18} />,

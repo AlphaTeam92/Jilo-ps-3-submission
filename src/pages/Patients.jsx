@@ -134,6 +134,14 @@ export default function Patients() {
                 </div>
               </div>
 
+              {/* Engagement Info */}
+              <div style={{ padding: '0 var(--space-lg)', marginBottom: 'var(--space-md)' }}>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <span className="badge badge-primary">{patient.language}</span>
+                  <span className="badge badge-info" style={{ fontSize: '0.65rem' }}>{patient.workflow}</span>
+                </div>
+              </div>
+
               <div className="patient-card-footer">
                 <div className="patient-risks">
                   <span className={`badge badge-${getRiskColor(patient.heart_risk)}`} title="Heart Risk">
@@ -231,6 +239,29 @@ export default function Patients() {
                         <span className="text-muted">{selectedPatient.temperature}°F • {selectedPatient.respiratory_rate} breaths/min</span>
                       </div>
                     </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Engagement History */}
+              <div className="drawer-section border-top">
+                <h3>Engagement History</h3>
+                <div className="metrics-list" style={{ marginTop: '1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                  <div className="metric-row">
+                    <span className="text-sm text-muted"><Phone size={14} style={{verticalAlign:'middle', marginRight:4}} /> Language</span>
+                    <span className="badge badge-primary">{selectedPatient.language}</span>
+                  </div>
+                  <div className="metric-row">
+                    <span className="text-sm text-muted"><MessageCircle size={14} style={{verticalAlign:'middle', marginRight:4}} /> Active Workflow</span>
+                    <strong className="text-sm">{selectedPatient.workflow}</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span className="text-sm text-muted"><Clock size={14} style={{verticalAlign:'middle', marginRight:4}} /> Last Voice Call</span>
+                    <strong className="text-sm">{selectedPatient.lastCallDate}</strong>
+                  </div>
+                  <div className="metric-row">
+                    <span className="text-sm text-muted"><Activity size={14} style={{verticalAlign:'middle', marginRight:4}} /> Status</span>
+                    <span className="badge badge-success">{selectedPatient.engagement_status}</span>
                   </div>
                 </div>
               </div>

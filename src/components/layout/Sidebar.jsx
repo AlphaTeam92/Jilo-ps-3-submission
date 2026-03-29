@@ -48,7 +48,7 @@ export default function Sidebar({ collapsed, onToggle }) {
         {!collapsed && (
           <div className="logo-text">
             <span className="logo-name">JiloCare</span>
-            <span className="logo-tag">PS3 Platform</span>
+            <span className="logo-tag">Voice AI Platform</span>
           </div>
         )}
       </div>
